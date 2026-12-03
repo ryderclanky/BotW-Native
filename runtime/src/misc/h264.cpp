@@ -5,9 +5,14 @@
 #include "../hle.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -29,6 +34,7 @@ namespace {
 constexpr uint32_t H264_STATUS_OK                = 0;
 constexpr uint32_t H264_STATUS_HAS_NOT_ENOUGH    = 100;
 constexpr uint32_t H264_STATUS_OUT_FRAME_FLAG    = 0x80;
+constexpr uint32_t H264_STATUS_NEED_IDR          = 0x400;
 constexpr uint32_t H264_ERR_PARAM                = 0xFF000001u;
 constexpr uint32_t H264_ERR_OUT_OF_MEMORY        = 0xFF080000u;
 
@@ -223,6 +229,128 @@ static bool parseSpsNal(const uint8_t* nal, size_t nalLen, SpsInfo& out) {
     return true;
 }
 
+// SPS_PATCH_BEGIN
+// The game expects one picture back for every H264DECExecute, but the Media Foundation decoder holds
+// pictures back to put B-frames into display order. Rewriting max_num_reorder_frames in the SPS to 0
+// makes it (in low-latency mode) return each picture at once, in decode order, as the game expects.
+// Returns false, leaving `out` untouched, if the SPS has no such field to rewrite.
+static bool patchSpsNoReorder(const uint8_t* nal, size_t nalLen, std::vector<uint8_t>& out) {
+    if (!nal || nalLen < 4 || (nal[0] & 0x1Fu) != 7) return false;
+
+    std::vector<uint8_t> rbsp;
+    for (size_t i = 1; i < nalLen; ++i) {
+        if (i >= 3 && nal[i] == 0x03 && nal[i - 1] == 0 && nal[i - 2] == 0) continue;
+        rbsp.push_back(nal[i]);
+    }
+
+    BitReader br(rbsp.data(), rbsp.size());
+    const uint32_t profile = br.readBits(8);
+    br.readBits(16); // constraint flags, level
+    br.readUE();     // seq_parameter_set_id
+    if (profile == 100 || profile == 110 || profile == 122 || profile == 244 || profile == 44 ||
+        profile == 83 || profile == 86 || profile == 118 || profile == 128 || profile == 138 ||
+        profile == 139 || profile == 134 || profile == 135) {
+        const uint32_t chroma = br.readUE();
+        if (chroma == 3) br.readBit();
+        br.readUE();
+        br.readUE();
+        br.readBit();
+        if (br.readBit()) { // seq_scaling_matrix_present_flag
+            for (int i = 0; i < (chroma != 3 ? 8 : 12); ++i) {
+                if (br.readBit()) skipScalingList(br, i < 6 ? 16 : 64);
+            }
+        }
+    }
+    br.readUE(); // log2_max_frame_num_minus4
+    const uint32_t pocType = br.readUE();
+    if (pocType == 0) {
+        br.readUE();
+    } else if (pocType == 1) {
+        br.readBit();
+        br.readSE();
+        br.readSE();
+        const uint32_t cycle = br.readUE();
+        for (uint32_t i = 0; i < cycle && !br.eof(); ++i) br.readSE();
+    }
+    br.readUE();  // max_num_ref_frames
+    br.readBit(); // gaps_in_frame_num_value_allowed_flag
+    br.readUE();  // width
+    br.readUE();  // height
+    if (!br.readBit()) br.readBit(); // frame_mbs_only_flag, mb_adaptive_frame_field_flag
+    br.readBit();                    // direct_8x8_inference_flag
+    if (br.readBit()) {              // frame_cropping_flag
+        for (int i = 0; i < 4; ++i) br.readUE();
+    }
+    if (!br.readBit()) return false; // vui_parameters_present_flag
+    if (br.readBit() && br.readBits(8) == 255) br.readBits(32); // aspect ratio
+    if (br.readBit()) br.readBit();                              // overscan
+    if (br.readBit()) {                                          // video signal type
+        br.readBits(4);
+        if (br.readBit()) br.readBits(24);
+    }
+    if (br.readBit()) { // chroma location
+        br.readUE();
+        br.readUE();
+    }
+    if (br.readBit()) { // timing
+        br.readBits(32);
+        br.readBits(32);
+        br.readBit();
+    }
+    bool anyHrd = false;
+    for (int h = 0; h < 2; ++h) { // NAL and VCL HRD parameters
+        if (!br.readBit()) continue;
+        anyHrd = true;
+        const uint32_t count = br.readUE();
+        br.readBits(8);
+        for (uint32_t i = 0; i <= count && !br.eof(); ++i) {
+            br.readUE();
+            br.readUE();
+            br.readBit();
+        }
+        br.readBits(20);
+    }
+    if (anyHrd) br.readBit(); // low_delay_hrd_flag
+    br.readBit();             // pic_struct_present_flag
+    if (!br.readBit()) return false; // bitstream_restriction_flag
+    br.readBit();
+    for (int i = 0; i < 4; ++i) br.readUE();
+
+    auto bitPosition = [&br]() { return br.bytePos * 8 + static_cast<size_t>(br.bitPos); };
+    const size_t reorderStart = bitPosition();
+    br.readUE(); // max_num_reorder_frames
+    const size_t reorderEnd = bitPosition();
+    br.readUE(); // max_dec_frame_buffering
+    const size_t dpbEnd = bitPosition();
+    if (br.eof() && dpbEnd > rbsp.size() * 8) return false;
+
+    std::vector<uint8_t> bits;
+    auto copyBits = [&](size_t from, size_t to) {
+        for (size_t i = from; i < to; ++i) bits.push_back((rbsp[i / 8] >> (7 - i % 8)) & 1u);
+    };
+    copyBits(0, reorderStart);
+    bits.push_back(1); // ue(0)
+    copyBits(reorderEnd, dpbEnd);
+    bits.push_back(1); // rbsp_stop_one_bit
+    while (bits.size() % 8) bits.push_back(0);
+
+    out.clear();
+    out.push_back(nal[0]);
+    int zeros = 0;
+    for (size_t i = 0; i < bits.size(); i += 8) {
+        uint8_t byte = 0;
+        for (size_t k = 0; k < 8; ++k) byte = static_cast<uint8_t>((byte << 1) | bits[i + k]);
+        if (zeros >= 2 && byte <= 3) {
+            out.push_back(0x03); // emulation prevention
+            zeros = 0;
+        }
+        out.push_back(byte);
+        zeros = byte == 0 ? zeros + 1 : 0;
+    }
+    return true;
+}
+// SPS_PATCH_END
+
 struct NalSpan {
     const uint8_t* ptr;
     size_t len;
@@ -289,7 +417,92 @@ static void ensureMfInitialized() {
 }
 #endif
 
+// Movie diagnostics: counters per decoder session, logged about once per second while decoding.
+struct H264Stats {
+    uint32_t exec = 0;        // H264DECExecute calls
+    uint32_t slices = 0;      // inputs that contained a slice
+    uint32_t mftOut = 0;      // frames the MFT produced
+    uint32_t delivered = 0;   // frames sent to the game
+    uint32_t black = 0;       // inputs that gave no picture and were answered with a black one
+    uint32_t begins = 0;
+    uint32_t ends = 0;
+    uint32_t inFail = 0;      // ProcessInput failures
+    uint32_t outFail = 0;     // ProcessOutput failures other than "need more input"
+    uint32_t changes = 0;     // output stream changes
+    uint32_t skipChecks = 0;  // H264DECCheckSkipableFrame calls
+    uint32_t seeks = 0;       // FindDecstartpoint / FindIdrpoint calls
+    uint32_t lastInHr = 0;
+    uint32_t lastOutHr = 0;
+    uint32_t delay = 0;       // inputs fed before the first output after a Begin
+    double firstTs = 0.0;
+    double lastTs = 0.0;
+
+    bool any() const { return exec || begins || ends || delivered || skipChecks || seeks; }
+};
+
+// Calls without a decoder handle; added to the next session line.
+static std::atomic<uint32_t> g_skipChecks{0};
+static std::atomic<uint32_t> g_seeks{0};
+static std::atomic<uint32_t> g_mftErrorsLogged{0};
+
+static uint32_t logThreadId() {
+    return static_cast<uint32_t>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+}
+
+static void logMftError(const char* what, uint32_t hr) {
+    if (g_mftErrorsLogged.fetch_add(1) < 20) {
+        LOG("h264: %s failed (hr=0x%08X)", what, hr);
+    }
+}
+
+// An input handed to the decoder whose picture has not come out yet.
+struct PendingInput {
+    double timestamp = 0.0;
+    uint32_t frameBuffer = 0;
+};
+
+// A decoded picture waiting to be given to the game.
+struct ReadyFrame {
+    std::vector<uint8_t> nv12; // empty = black (no picture from the decoder)
+    double timestamp = 0.0;
+    uint32_t frameBuffer = 0;
+    SpsInfo sps{};
+};
+
 struct H264DecoderSession {
+    H264Stats stats{};
+    std::chrono::steady_clock::time_point lastReport{};
+    uint32_t totalInputs = 0;
+    uint32_t beginCount = 0;
+    uint32_t inputsSinceBegin = 0;
+    bool outputSinceBegin = false;
+
+    std::map<int64_t, PendingInput> pending; // keyed by MFT sample time
+    std::deque<ReadyFrame> ready;            // decode order, straight from the decoder
+    // The patched SPS makes the decoder give pictures in decode order (B frames after the P frame they
+    // precede). This buffer puts them back in display order (by timestamp) before the game sees them.
+    std::vector<ReadyFrame> reorder;
+    ReadyFrame lastShown{};
+    bool haveLastShown = false;
+    uint32_t repeats = 0;
+
+    void report(const char* why) {
+        stats.skipChecks += g_skipChecks.exchange(0);
+        stats.seeks += g_seeks.exchange(0);
+        if (!stats.any()) return;
+        LOG("h264: %s mem=%08X exec=%u slices=%u out=%u delivered=%u black=%u begins=%u ends=%u pending=%u queued=%u delay=%u inFail=%u(%08X) outFail=%u(%08X) change=%u skipChk=%u seek=%u ts=%.4f..%.4f total=%u",
+            why, memPtr, stats.exec, stats.slices, stats.mftOut, stats.delivered, stats.black, stats.begins,
+            stats.ends, static_cast<unsigned>(pending.size()), static_cast<unsigned>(ready.size()), stats.delay,
+            stats.inFail, stats.lastInHr, stats.outFail, stats.lastOutHr, stats.changes,
+            stats.skipChecks, stats.seeks, stats.firstTs, stats.lastTs, totalInputs);
+        stats = H264Stats{};
+        lastReport = std::chrono::steady_clock::now();
+    }
+
+    void reportIfDue() {
+        if (std::chrono::steady_clock::now() - lastReport >= std::chrono::seconds(1)) report("stats");
+    }
+
     uint32_t memPtr = 0;
     uint32_t memSize = 0;
     uint32_t fptrOutput = 0;
@@ -303,8 +516,6 @@ struct H264DecoderSession {
     SpsInfo  sps{};
     std::vector<uint8_t> lastSpsNal;
     std::vector<uint8_t> lastPpsNal;
-    std::vector<uint8_t> lastFrameNV12;
-    uint32_t decodedFrameCount = 0;
     bool     sentSpsPpsToDecoder = false;
 
 #ifdef _WIN32
@@ -373,7 +584,7 @@ struct H264DecoderSession {
             return false;
         }
 
-        // Enable low-latency mode so decoded frames are produced immediately without B-frame delay
+        // No decoder-side delay; together with patchSpsNoReorder every input returns its picture.
         IMFAttributes* attrs = nullptr;
         if (SUCCEEDED(mft->GetAttributes(&attrs)) && attrs) {
             attrs->SetUINT32(kCODECAPI_AVLowLatencyMode, 1);
@@ -402,9 +613,25 @@ struct H264DecoderSession {
         return true;
     }
 
-    bool drainMftOutputs(uint32_t width, uint32_t height) {
-        if (!mft) return false;
-        bool gotFrame = false;
+    // Find (and forget) the input whose sample time is closest to an output's.
+    PendingInput takePending(int64_t sampleTime) {
+        PendingInput result{};
+        result.timestamp = static_cast<double>(sampleTime) / 10000.0;
+        if (pending.empty()) return result;
+        auto it = pending.lower_bound(sampleTime);
+        if (it == pending.end()) {
+            --it;
+        } else if (it != pending.begin() && it->first != sampleTime) {
+            auto prev = std::prev(it);
+            if (sampleTime - prev->first < it->first - sampleTime) it = prev;
+        }
+        result = it->second;
+        pending.erase(it);
+        return result;
+    }
+
+    void drainMftOutputs(uint32_t width, uint32_t height) {
+        if (!mft) return;
         uint32_t dstPitch = (width + 255u) & ~255u;
         size_t nv12Size = static_cast<size_t>(dstPitch) * height * 3u / 2u;
 
@@ -438,8 +665,14 @@ struct H264DecoderSession {
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                 if (outBuf) outBuf->Release();
                 if (outSample) outSample->Release();
-                configureOutputType(width, height);
+                ++stats.changes;
+                if (!configureOutputType(width, height)) logMftError("reconfigure output", static_cast<uint32_t>(hr));
                 continue;
+            }
+            if (FAILED(hr) && hr != MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                ++stats.outFail;
+                stats.lastOutHr = static_cast<uint32_t>(hr);
+                logMftError("ProcessOutput", static_cast<uint32_t>(hr));
             }
             if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(hr)) {
                 if (outBuf) outBuf->Release();
@@ -449,6 +682,8 @@ struct H264DecoderSession {
 
             IMFSample* sampleToRead = odb.pSample ? odb.pSample : outSample;
             if (sampleToRead) {
+                LONGLONG sampleTime = 0;
+                if (FAILED(sampleToRead->GetSampleTime(&sampleTime))) sampleTime = 0;
                 IMFMediaBuffer* contigBuf = nullptr;
                 if (SUCCEEDED(sampleToRead->ConvertToContiguousBuffer(&contigBuf)) && contigBuf) {
                     BYTE* rawPtr = nullptr;
@@ -461,8 +696,9 @@ struct H264DecoderSession {
                             paddedH = outPaddedHeight;
                         }
 
-                        lastFrameNV12.assign(nv12Size, 0);
-                        uint8_t* dstY  = lastFrameNV12.data();
+                        ReadyFrame frame;
+                        frame.nv12.assign(nv12Size, 0);
+                        uint8_t* dstY  = frame.nv12.data();
                         uint8_t* dstUV = dstY + static_cast<size_t>(dstPitch) * height;
                         const uint8_t* srcY  = rawPtr;
                         const uint8_t* srcUV = rawPtr + static_cast<size_t>(srcStride) * paddedH;
@@ -484,8 +720,18 @@ struct H264DecoderSession {
                                             copyW);
                             }
                         }
-                        gotFrame = true;
                         contigBuf->Unlock();
+
+                        const PendingInput in = takePending(static_cast<int64_t>(sampleTime));
+                        frame.timestamp = in.timestamp;
+                        frame.frameBuffer = in.frameBuffer;
+                        frame.sps = sps;
+                        if (frame.frameBuffer != 0) ready.push_back(std::move(frame));
+                        ++stats.mftOut;
+                        if (!outputSinceBegin) {
+                            outputSinceBegin = true;
+                            stats.delay = inputsSinceBegin;
+                        }
                     }
                     contigBuf->Release();
                 }
@@ -497,10 +743,9 @@ struct H264DecoderSession {
             if (outBuf) outBuf->Release();
             if (outSample) outSample->Release();
         }
-        return gotFrame;
     }
 
-    bool feedAnnexB(const uint8_t* data, size_t len, uint64_t sampleTime100ns, uint32_t width, uint32_t height) {
+    bool feedAnnexB(const uint8_t* data, size_t len, int64_t sampleTime100ns, uint32_t width, uint32_t height) {
         if (!mft && !initMft(width, height)) return false;
 
         IMFSample* inSample = nullptr;
@@ -527,10 +772,16 @@ struct H264DecoderSession {
             drainMftOutputs(width, height);
             hr = mft->ProcessInput(0, inSample, 0);
         }
+        if (FAILED(hr)) {
+            ++stats.inFail;
+            stats.lastInHr = static_cast<uint32_t>(hr);
+            logMftError("ProcessInput", static_cast<uint32_t>(hr));
+        }
         inBuf->Release();
         inSample->Release();
 
-        return drainMftOutputs(width, height);
+        drainMftOutputs(width, height);
+        return SUCCEEDED(hr);
     }
 #endif
 
@@ -554,15 +805,86 @@ static H264DecoderSession& getSessionLocked(uint32_t memPtr) {
     return sess;
 }
 
-static void resolveMemAndSize(uint32_t a0, uint32_t a1, uint32_t& outMem, uint32_t& outSize) {
-    bool a0IsPtr = (a0 >= 0x10000000u && a0 < 0x50000000u);
-    bool a1IsPtr = (a1 >= 0x10000000u && a1 < 0x50000000u);
-    if (a1IsPtr && !a0IsPtr) {
-        outSize = a0;
-        outMem  = a1;
+// Write one decoded picture into the buffer given with its input and call the game's output callback.
+// Must be called without g_h264Mutex held.
+static void deliverFrame(PPCContext* c, uint32_t memPtr, uint32_t fptrOutput, uint32_t userMemory,
+                         const ReadyFrame& frame) {
+    const uint32_t width  = frame.sps.width;
+    const uint32_t height = frame.sps.height;
+    const uint32_t pitch  = (width + 255u) & ~255u;
+    const size_t ySize  = static_cast<size_t>(pitch) * height;
+    const size_t uvSize = static_cast<size_t>(pitch) * (height / 2u);
+
+    mem::commit(frame.frameBuffer, ySize + uvSize, true);
+    uint8_t* dst = mem::host(frame.frameBuffer);
+    if (frame.nv12.size() == ySize + uvSize) {
+        std::memcpy(dst, frame.nv12.data(), ySize + uvSize);
     } else {
-        outMem  = a0;
-        outSize = a1;
+        std::memset(dst, 16, ySize);
+        std::memset(dst + ySize, 128, uvSize);
+    }
+
+    if (fptrOutput == 0) return;
+
+    uint32_t outputAddr   = memPtr + 0x100u;
+    uint32_t ptrArrayAddr = memPtr + 0x110u;
+    uint32_t resultAddr   = memPtr + 0x140u;
+
+    mem::commit(outputAddr, 0xC0, true);
+    std::memset(mem::host(outputAddr), 0, 0xC0);
+
+    uint64_t tsBits = 0;
+    std::memcpy(&tsBits, &frame.timestamp, sizeof(double));
+
+    // H264DecodeResult (0x78 bytes)
+    mem::w32(resultAddr + 0x00, 100u);        // status (100 = decoded frame ready)
+    mem::w64(resultAddr + 0x08, tsBits);      // timestamp (double BE)
+    mem::w32(resultAddr + 0x10, width);       // inputWidth
+    mem::w32(resultAddr + 0x14, height);      // inputHeight
+    mem::w32(resultAddr + 0x18, pitch);       // nextLine (row pitch)
+    mem::w32(resultAddr + 0x1C, frame.sps.cropEnable);
+    mem::w32(resultAddr + 0x20, frame.sps.cropTop);
+    mem::w32(resultAddr + 0x24, frame.sps.cropBottom);
+    mem::w32(resultAddr + 0x28, frame.sps.cropLeft);
+    mem::w32(resultAddr + 0x2C, frame.sps.cropRight);
+    mem::w32(resultAddr + 0x44, frame.frameBuffer); // framebuffer pointer at +68 (0x44)
+
+    // H264DecodeResult* array[1]
+    mem::w32(ptrArrayAddr, resultAddr);
+
+    // H264DecodeOutput (0x0C bytes)
+    mem::w32(outputAddr + 0x00, 1u);          // frameCount = 1
+    mem::w32(outputAddr + 0x04, ptrArrayAddr);// decodeResults = &resultPtr
+    mem::w32(outputAddr + 0x08, userMemory);  // userMemory
+
+    guest_call(c, fptrOutput, {outputAddr});
+}
+
+// H264DECEnd / H264DECFlush: hand any picture not yet delivered to the game.
+// The MFT is deliberately not drained: the game brackets single frames of one continuous stream with
+// Begin/End, and draining throws away the reference pictures the following frames need.
+static void deliverQueued(PPCContext* c, uint32_t memPtr, bool isEnd) {
+    std::deque<ReadyFrame> frames;
+    uint32_t fptrOutput = 0;
+    uint32_t userMemory = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_h264Mutex);
+        auto it = g_sessions.find(memPtr);
+        if (it == g_sessions.end()) return;
+        auto& sess = it->second;
+        frames.swap(sess.ready);
+        fptrOutput = sess.fptrOutput;
+        userMemory = sess.userMemory;
+        if (isEnd) ++sess.stats.ends;
+        sess.stats.delivered += static_cast<uint32_t>(frames.size());
+        if (isEnd && sess.beginCount <= 10) {
+            LOG("h264: End mem=%08X tid=%08X queued=%u inputs=%u", memPtr, logThreadId(),
+                static_cast<unsigned>(frames.size()), sess.totalInputs);
+        }
+        sess.reportIfDue();
+    }
+    for (const auto& frame : frames) {
+        deliverFrame(c, memPtr, fptrOutput, userMemory, frame);
     }
 }
 
@@ -597,8 +919,8 @@ HLE_EXPORT(h264, H264DECCheckMemSegmentation) {
 
 // H264DECInitParam(memorySize, memory)
 HLE_EXPORT(h264, H264DECInitParam) {
-    uint32_t memPtr = 0, memSize = 0;
-    resolveMemAndSize(ARG(0), ARG(1), memPtr, memSize);
+    uint32_t memSize = ARG(0);
+    uint32_t memPtr  = ARG(1);
     if (memPtr == 0) {
         RET(H264_ERR_PARAM);
         return;
@@ -606,6 +928,7 @@ HLE_EXPORT(h264, H264DECInitParam) {
 
     std::lock_guard<std::mutex> lock(g_h264Mutex);
     auto& sess = getSessionLocked(memPtr);
+    sess.report("init");
     sess.memSize = memSize;
     sess.fptrOutput = 0;
     sess.outputPerFrame = 0;
@@ -613,7 +936,16 @@ HLE_EXPORT(h264, H264DECInitParam) {
     sess.bitstreamPtr = 0;
     sess.bitstreamLen = 0;
     sess.timestamp = 0.0;
-    sess.decodedFrameCount = 0;
+    sess.totalInputs = 0;
+    sess.beginCount = 0;
+    sess.pending.clear();
+    sess.ready.clear();
+    sess.reorder.clear();
+    sess.haveLastShown = false;
+#ifdef _WIN32
+    sess.releaseMft();
+#endif
+    LOG("h264: InitParam mem=%08X size=%u tid=%08X", memPtr, memSize, logThreadId());
 
     if (memSize >= 0x200) {
         mem::commit(memPtr, 0x200, true);
@@ -647,6 +979,7 @@ HLE_EXPORT(h264, H264DECSetParam_OUTPUT_PER_FRAME) {
     std::lock_guard<std::mutex> lock(g_h264Mutex);
     auto& sess = getSessionLocked(memPtr);
     sess.outputPerFrame = value;
+    LOG("h264: SetParam OUTPUT_PER_FRAME=%u mem=%08X", value, memPtr);
     RET(H264_STATUS_OK);
 }
 
@@ -676,6 +1009,7 @@ HLE_EXPORT(h264, H264DECSetParam) {
     }
     std::lock_guard<std::mutex> lock(g_h264Mutex);
     auto& sess = getSessionLocked(memPtr);
+    LOG("h264: SetParam id=%08X value=%08X mem=%08X", paramId, valuePtr, memPtr);
     switch (paramId) {
         case H264_PARAM_FPTR_OUTPUT:
             sess.fptrOutput = valuePtr;
@@ -701,11 +1035,14 @@ HLE_EXPORT(h264, H264DECOpen) {
         return;
     }
     std::lock_guard<std::mutex> lock(g_h264Mutex);
-    getSessionLocked(memPtr);
+    auto& sess = getSessionLocked(memPtr);
+    LOG("h264: Open mem=%08X tid=%08X sessions=%u fptr=%08X", memPtr, logThreadId(),
+        static_cast<unsigned>(g_sessions.size()), sess.fptrOutput);
     RET(H264_STATUS_OK);
 }
 
 // H264DECBegin(memory)
+// The game brackets decode runs with Begin/End; the decoder and its references live until Close.
 HLE_EXPORT(h264, H264DECBegin) {
     uint32_t memPtr = ARG(0);
     if (memPtr == 0) {
@@ -714,11 +1051,17 @@ HLE_EXPORT(h264, H264DECBegin) {
     }
     std::lock_guard<std::mutex> lock(g_h264Mutex);
     auto& sess = getSessionLocked(memPtr);
-    sess.decodedFrameCount = 0;
-    sess.lastFrameNV12.clear();
-#ifdef _WIN32
-    sess.releaseMft();
-#endif
+    ++sess.beginCount;
+    ++sess.stats.begins;
+    sess.pending.clear();
+    sess.ready.clear();
+    sess.reorder.clear();
+    sess.haveLastShown = false;
+    sess.inputsSinceBegin = 0;
+    sess.outputSinceBegin = false;
+    if (sess.beginCount <= 10) {
+        LOG("h264: Begin #%u mem=%08X tid=%08X", sess.beginCount, memPtr, logThreadId());
+    }
     RET(H264_STATUS_OK);
 }
 
@@ -794,19 +1137,14 @@ HLE_EXPORT(h264, H264DECExecute) {
 
     uint32_t fptrOutput = 0;
     uint32_t userMemory = 0;
-    uint32_t width = 1280;
-    uint32_t height = 720;
-    uint32_t pitch = 1280;
-    SpsInfo sps{};
-    double timestamp = 0.0;
-    bool emitFrame = false;
+    std::deque<ReadyFrame> frames;
 
     {
         std::lock_guard<std::mutex> lock(g_h264Mutex);
         auto& sess = getSessionLocked(memPtr);
         fptrOutput = sess.fptrOutput;
         userMemory = sess.userMemory;
-        timestamp  = sess.timestamp;
+        double timestamp = sess.timestamp;
 
         size_t bsLen = sess.bitstreamLen;
         const uint8_t* bsData = nullptr;
@@ -834,101 +1172,133 @@ HLE_EXPORT(h264, H264DECExecute) {
             }
         }
 
-        if (sess.sps.valid) {
-            sps = sess.sps;
-        } else if (g_lastParsedSps.valid) {
-            sps = g_lastParsedSps;
-            sess.sps = sps;
-        } else {
-            sps.width = 1280;
-            sps.height = 720;
-            sps.valid = true;
+        if (!sess.sps.valid) {
+            if (g_lastParsedSps.valid) {
+                sess.sps = g_lastParsedSps;
+            } else {
+                sess.sps.width = 1280;
+                sess.sps.height = 720;
+                sess.sps.valid = true;
+            }
         }
-        width  = sps.width;
-        height = sps.height;
-        pitch  = (width + 255u) & ~255u;
+        const uint32_t width  = sess.sps.width;
+        const uint32_t height = sess.sps.height;
 
-        bool decodedNew = false;
+        if (sess.totalInputs == 0 && sess.beginCount <= 1) {
+            LOG("h264: first Execute mem=%08X tid=%08X %ux%u len=%u ts=%.4f frameBuffer=%08X",
+                memPtr, logThreadId(), width, height, static_cast<unsigned>(bsLen), timestamp, frameBuffer);
+        }
+        if (sess.stats.exec == 0) sess.stats.firstTs = timestamp;
+        sess.stats.lastTs = timestamp;
+        ++sess.stats.exec;
+        if (hasSlice) ++sess.stats.slices;
+
 #ifdef _WIN32
         if (bsData && bsLen > 0) {
-            std::vector<uint8_t> combined;
-            const uint8_t* feedPtr = bsData;
-            size_t feedLen = bsLen;
-            if (!sess.sentSpsPpsToDecoder && (!sess.lastSpsNal.empty() || !sess.lastPpsNal.empty())) {
+            if (!sess.mft) sess.initMft(width, height);
+
+            // Rebuild the input with every SPS patched, adding the last SPS/PPS to a new decoder.
+            std::vector<uint8_t> feed;
+            feed.reserve(bsLen + 128);
+            auto addNal = [&feed](const uint8_t* nal, size_t len) {
                 static const uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
-                if (!sess.lastSpsNal.empty()) {
-                    combined.insert(combined.end(), kStartCode, kStartCode + 4);
-                    combined.insert(combined.end(), sess.lastSpsNal.begin(), sess.lastSpsNal.end());
+                std::vector<uint8_t> patched;
+                if (patchSpsNoReorder(nal, len, patched)) {
+                    nal = patched.data();
+                    len = patched.size();
                 }
-                if (!sess.lastPpsNal.empty()) {
-                    combined.insert(combined.end(), kStartCode, kStartCode + 4);
-                    combined.insert(combined.end(), sess.lastPpsNal.begin(), sess.lastPpsNal.end());
+                feed.insert(feed.end(), kStartCode, kStartCode + 4);
+                feed.insert(feed.end(), nal, nal + len);
+            };
+            const auto nals = scanAnnexBNals(bsData, bsLen);
+            if (!sess.sentSpsPpsToDecoder) {
+                bool hasSps = false, hasPps = false;
+                for (const auto& nal : nals) {
+                    hasSps |= nal.type == 7;
+                    hasPps |= nal.type == 8;
                 }
-                combined.insert(combined.end(), bsData, bsData + bsLen);
-                feedPtr = combined.data();
-                feedLen = combined.size();
-                sess.sentSpsPpsToDecoder = true;
+                if (!hasSps && !sess.lastSpsNal.empty()) addNal(sess.lastSpsNal.data(), sess.lastSpsNal.size());
+                if (!hasPps && !sess.lastPpsNal.empty()) addNal(sess.lastPpsNal.data(), sess.lastPpsNal.size());
+                sess.sentSpsPpsToDecoder = !sess.lastSpsNal.empty() && !sess.lastPpsNal.empty();
             }
-            uint64_t pts100ns = static_cast<uint64_t>(sess.decodedFrameCount) * 333333ULL;
-            decodedNew = sess.feedAnnexB(feedPtr, feedLen, pts100ns, width, height);
+            for (const auto& nal : nals) addNal(nal.ptr, nal.len);
+
+            // The game's timestamps are milliseconds; keep the sample times unique.
+            int64_t sampleTime = static_cast<int64_t>(timestamp * 10000.0);
+            while (sess.pending.count(sampleTime)) ++sampleTime;
+            if (hasSlice) sess.pending[sampleTime] = PendingInput{timestamp, frameBuffer};
+            // Inputs that never produce a picture must not pile up.
+            while (sess.pending.size() > 64) sess.pending.erase(sess.pending.begin());
+
+            ++sess.inputsSinceBegin;
+            if (!sess.feedAnnexB(feed.data(), feed.size(), sampleTime, width, height)) {
+                sess.pending.erase(sampleTime);
+            }
         }
 #endif
+        ++sess.totalInputs;
 
-        emitFrame = hasSlice || decodedNew;
-        if (emitFrame) {
-            size_t ySize  = static_cast<size_t>(pitch) * height;
-            size_t uvSize = static_cast<size_t>(pitch) * (height / 2u);
-            mem::commit(frameBuffer, ySize + uvSize, true);
-            uint8_t* dst  = mem::host(frameBuffer);
-
-            if (sess.lastFrameNV12.size() == ySize + uvSize) {
-                std::memcpy(dst, sess.lastFrameNV12.data(), ySize + uvSize);
-            } else {
-                std::memset(dst, 16, ySize);
-                std::memset(dst + ySize, 128, uvSize);
-            }
-            ++sess.decodedFrameCount;
+        // The game waits for a picture for every input. If the decoder gave none, answer with black.
+        if (hasSlice && sess.ready.empty()) {
+            ReadyFrame black;
+            black.timestamp = timestamp;
+            black.frameBuffer = frameBuffer;
+            black.sps = sess.sps;
+            sess.ready.push_back(std::move(black));
+#ifdef _WIN32
+            sess.pending.clear();
+#endif
+            ++sess.stats.black;
         }
+        if (sess.totalInputs <= 20) {
+            LOG("h264: Execute #%u len=%u ts=%.4f ready=%u black=%u", sess.totalInputs, static_cast<unsigned>(bsLen),
+                timestamp, static_cast<unsigned>(sess.ready.size()), sess.stats.black);
+        }
+
+        // Display order: hold kReorderDepth pictures (the movies use at most 2 reordered frames) and give
+        // the one with the lowest timestamp. The game needs a picture for every Execute, so while the
+        // buffer is filling (start of a stream) the last picture shown is repeated.
+        constexpr size_t kReorderDepth = 2;
+        while (!sess.ready.empty()) {
+            ReadyFrame f = std::move(sess.ready.front());
+            sess.ready.pop_front();
+            auto pos = std::upper_bound(sess.reorder.begin(), sess.reorder.end(), f.timestamp,
+                [](double ts, const ReadyFrame& r) { return ts < r.timestamp; });
+            sess.reorder.insert(pos, std::move(f));
+        }
+        size_t count = 0;
+        if (sess.reorder.size() > kReorderDepth) {
+            count = sess.reorder.size() > kReorderDepth + 8 ? 2 : 1;
+            for (size_t i = 0; i < count; ++i) {
+                frames.push_back(std::move(sess.reorder.front()));
+                sess.reorder.erase(sess.reorder.begin());
+            }
+            sess.lastShown = frames.back();
+            sess.haveLastShown = true;
+        } else if (sess.haveLastShown) {
+            frames.push_back(sess.lastShown);
+            ++sess.repeats;
+            count = 1;
+        } else if (!sess.reorder.empty()) {
+            frames.push_back(std::move(sess.reorder.front()));
+            sess.reorder.erase(sess.reorder.begin());
+            sess.lastShown = frames.back();
+            sess.haveLastShown = true;
+            count = 1;
+        }
+        // Write into the buffer the game just handed over.
+        for (auto& f : frames) f.frameBuffer = frameBuffer;
+        if (sess.totalInputs <= 20) {
+            LOG("h264: reorder #%u held=%u shown ts=%.4f repeats=%u", sess.totalInputs,
+                static_cast<unsigned>(sess.reorder.size()), frames.empty() ? -1.0 : frames.back().timestamp,
+                sess.repeats);
+        }
+        sess.stats.delivered += static_cast<uint32_t>(count);
+        sess.reportIfDue();
     }
 
-    if (!emitFrame) {
-        RET(H264_STATUS_HAS_NOT_ENOUGH);
-        return;
-    }
-
-    if (fptrOutput != 0) {
-        uint32_t outputAddr   = memPtr + 0x100u;
-        uint32_t ptrArrayAddr = memPtr + 0x110u;
-        uint32_t resultAddr   = memPtr + 0x140u;
-
-        mem::commit(outputAddr, 0xC0, true);
-        std::memset(mem::host(outputAddr), 0, 0xC0);
-
-        uint64_t tsBits = 0;
-        std::memcpy(&tsBits, &timestamp, sizeof(double));
-
-        // H264DecodeResult (0x78 bytes)
-        mem::w32(resultAddr + 0x00, 100u);        // status (100 = decoded frame ready)
-        mem::w64(resultAddr + 0x08, tsBits);      // timestamp (double BE)
-        mem::w32(resultAddr + 0x10, width);       // inputWidth
-        mem::w32(resultAddr + 0x14, height);      // inputHeight
-        mem::w32(resultAddr + 0x18, pitch);       // nextLine (row pitch)
-        mem::w32(resultAddr + 0x1C, sps.cropEnable);
-        mem::w32(resultAddr + 0x20, sps.cropTop);
-        mem::w32(resultAddr + 0x24, sps.cropBottom);
-        mem::w32(resultAddr + 0x28, sps.cropLeft);
-        mem::w32(resultAddr + 0x2C, sps.cropRight);
-        mem::w32(resultAddr + 0x44, frameBuffer); // framebuffer pointer at +68 (0x44)
-
-        // H264DecodeResult* array[1]
-        mem::w32(ptrArrayAddr, resultAddr);
-
-        // H264DecodeOutput (0x0C bytes)
-        mem::w32(outputAddr + 0x00, 1u);          // frameCount = 1
-        mem::w32(outputAddr + 0x04, ptrArrayAddr);// decodeResults = &resultPtr
-        mem::w32(outputAddr + 0x08, userMemory);  // userMemory
-
-        guest_call(c, fptrOutput, {outputAddr});
+    for (const auto& frame : frames) {
+        deliverFrame(c, memPtr, fptrOutput, userMemory, frame);
     }
 
     RET(H264_STATUS_OUT_FRAME_FLAG | H264_STATUS_HAS_NOT_ENOUGH);
@@ -941,15 +1311,7 @@ HLE_EXPORT(h264, H264DECFlush) {
         RET(H264_ERR_PARAM);
         return;
     }
-    std::lock_guard<std::mutex> lock(g_h264Mutex);
-    auto it = g_sessions.find(memPtr);
-    if (it != g_sessions.end()) {
-#ifdef _WIN32
-        if (it->second.mft) {
-            it->second.mft->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
-        }
-#endif
-    }
+    deliverQueued(c, memPtr, false);
     RET(H264_STATUS_OK);
 }
 
@@ -960,14 +1322,7 @@ HLE_EXPORT(h264, H264DECEnd) {
         RET(H264_ERR_PARAM);
         return;
     }
-    std::lock_guard<std::mutex> lock(g_h264Mutex);
-    auto it = g_sessions.find(memPtr);
-    if (it != g_sessions.end()) {
-#ifdef _WIN32
-        it->second.releaseMft();
-#endif
-        it->second.lastFrameNV12.clear();
-    }
+    deliverQueued(c, memPtr, true);
     RET(H264_STATUS_OK);
 }
 
@@ -981,6 +1336,8 @@ HLE_EXPORT(h264, H264DECClose) {
     std::lock_guard<std::mutex> lock(g_h264Mutex);
     auto it = g_sessions.find(memPtr);
     if (it != g_sessions.end()) {
+        it->second.report("before Close");
+        LOG("h264: Close mem=%08X tid=%08X inputs=%u", memPtr, logThreadId(), it->second.totalInputs);
 #ifdef _WIN32
         it->second.releaseMft();
 #endif
@@ -994,6 +1351,7 @@ HLE_EXPORT(h264, H264DECCheckSkipableFrame) {
     uint32_t bsPtr      = ARG(0);
     uint32_t bsLen      = ARG(1);
     uint32_t outSkipPtr = ARG(2);
+    ++g_skipChecks;
     if (outSkipPtr != 0) {
         uint32_t skippable = 0;
         if (bsPtr != 0 && bsLen > 0) {
@@ -1016,6 +1374,7 @@ HLE_EXPORT(h264, H264DECFindDecstartpoint) {
     uint32_t bsPtr     = ARG(0);
     uint32_t bsLen     = ARG(1);
     uint32_t outOffPtr = ARG(2);
+    ++g_seeks;
     if (outOffPtr != 0) {
         uint32_t foundOffset = 0;
         if (bsPtr != 0 && bsLen > 0) {
