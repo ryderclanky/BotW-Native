@@ -1,6 +1,7 @@
 """Convert the [TextureRedefine] rules of Cemu's BotW "Graphics" pack (CC0) into a C++ table for the
 built-in resolution scaling (runtime/cemu_shims/graphic_pack_shim.cpp). Shadow-map rules ($shadowRes)
-are skipped; resolution expressions become scale * N (+ 0.49 where the pack adds it).
+and subtitle/popup letter-box rules are skipped; resolution expressions become scale * N
+(+ 0.49 where the pack adds it).
 
 usage: uv run python -I tools/gen_texture_rules.py <Graphics/rules.txt> runtime/cemu_shims/botw_texture_rules.inc
 """
@@ -13,6 +14,24 @@ KEYS = {"width", "height", "depth", "formats", "formatsexcluded", "tilemodes", "
 
 def nums(v: str) -> list[int]:
     return [int(x, 0) for x in re.findall(r"0x[0-9a-fA-F]+|\d+", v)]
+
+
+# The Cemu pack labels these as subtitle and popup letter-box render targets.
+# Scaling them makes the text disappear in BotW-Native at 2x resolution.
+# Match the full texture fingerprint so unrelated textures keep scaling.
+NATIVE_LETTER_BOXES = {(512, 96), (500, 94), (480, 32), (464, 28)}
+
+
+def is_native_letter_box(rule: dict[str, str]) -> bool:
+    return (
+        (int(rule["width"]), int(rule["height"])) in NATIVE_LETTER_BOXES
+        and int(rule.get("depth", "-1")) == 1
+        and nums(rule.get("formats", "")) == [0x01A]
+        and nums(rule.get("tilemodes", "")) == [0x004]
+        and not nums(rule.get("formatsexcluded", ""))
+        and not nums(rule.get("tilemodesexcluded", ""))
+        and int(rule.get("overwriteformat", "-1"), 0) == -1
+    )
 
 
 def scaled(expr: str) -> tuple[int, float] | None:
@@ -40,10 +59,15 @@ def main() -> None:
         if k.lower() in KEYS:
             cur[k.lower()] = v
     rows = []
+    shadow_skipped = native_skipped = 0
     for r in rules:
         w, h = scaled(r["overwritewidth"]), scaled(r["overwriteheight"])
         if w is None or h is None:
+            shadow_skipped += 1
             continue  # shadow maps
+        if is_native_letter_box(r):
+            native_skipped += 1
+            continue
         lst = lambda k: "{" + ", ".join(f"0x{x:03x}" for x in nums(r.get(k, ""))) + "}"
         rows.append(f"    {{{int(r['width'])}, {int(r['height'])}, {int(r.get('depth', '-1'))}, {lst('formats')}, "
                     f"{lst('formatsexcluded')}, {lst('tilemodes')}, {lst('tilemodesexcluded')}, "
@@ -52,10 +76,11 @@ def main() -> None:
             "// pack (cemu_graphic_packs, CC0; by Kiri, Skalfate, rajkosto, NAVras). Do not edit.\n"
             "// width, height, depth, formats, formats excluded, tile modes, tile modes excluded,\n"
             "// overwrite format, overwrite width = scale * N (+ add), overwrite height = scale * N (+ add)\n"
+            "// Subtitle and popup letter-box render targets remain at native dimensions.\n"
             + "\n".join(rows) + "\n")
     with open(out, "w") as f:
         f.write(text)
-    print(f"{len(rows)} rules ({len(rules) - len(rows)} shadow rules skipped)")
+    print(f"{len(rows)} rules ({shadow_skipped} shadow, {native_skipped} native UI rules skipped)")
 
 
 if __name__ == "__main__":
