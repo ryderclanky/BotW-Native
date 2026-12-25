@@ -2,6 +2,7 @@
 // pack (cemu_graphic_packs, CC0; by Kiri, Skalfate, rajkosto, NAVras). Do not edit.
 // width, height, depth, formats, formats excluded, tile modes, tile modes excluded,
 // overwrite format, overwrite width = scale * N (+ add), overwrite height = scale * N (+ add)
+// Subtitle and popup letter-box render targets remain at native dimensions.
     {1280, 720, -1, {0x001, 0x005, 0x007, 0x019, 0x01a, 0x41a, 0x80e, 0x806, 0x816, 0x820}, {}, {}, {0x001}, -1, 1280, 0.0, 720, 0.0},
     {864, 480, -1, {0x019}, {}, {}, {}, -1, 864, 0.0, 480, 0.0},
     {854, 480, -1, {0x019}, {}, {}, {}, -1, 854, 0.0, 480, 0.0},
@@ -53,7 +54,3 @@
     {512, 256, 1, {0x001}, {}, {0x004}, {}, -1, 512, 0.0, 256, 0.0},
     {256, 128, 1, {0x001}, {}, {0x004}, {}, -1, 256, 0.0, 128, 0.0},
     {293, 185, 1, {0x01a}, {}, {0x004}, {}, -1, 293, 0.0, 185, 0.0},
-    {512, 96, 1, {0x01a}, {}, {0x004}, {}, -1, 512, 0.0, 96, 0.0},
-    {500, 94, 1, {0x01a}, {}, {0x004}, {}, -1, 500, 0.0, 94, 0.0},
-    {480, 32, 1, {0x01a}, {}, {0x004}, {}, -1, 480, 0.0, 32, 0.0},
-    {464, 28, 1, {0x01a}, {}, {0x004}, {}, -1, 464, 0.0, 28, 0.0},

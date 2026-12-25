@@ -33,6 +33,7 @@ jobs:
           g++ -std=c++20 -pthread -Iruntime/include -Iruntime/src tests/swkbd_test.cpp runtime/src/misc/swkbd.cpp -o build/swkbd_test
           ./build/swkbd_test
           python3 tests/test_codegen_overrides.py
+          python3 tests/test_texture_rules.py
       - name: Vulkan device smoke test
         run: |
           set +e
